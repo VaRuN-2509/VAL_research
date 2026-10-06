@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 from openai import OpenAI
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 REQUIRED_KEYS = {"pos_style", "neg_style", "pos", "neg"}
 
@@ -107,17 +108,53 @@ def generate_dataset(
     concept: str,
     num_examples: int,
     model: str,
-    client: OpenAI,
 ) -> list[dict]:
-    prompt = build_prompt(concept, num_examples)
+    prompt = build_prompt(concept, num_examples=70)
     print(f"Calling {model} for {num_examples} pairs (concept: {concept!r})…")
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=1.0,
+
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    model = AutoModelForCausalLM.from_pretrained(
+        model).to(device = "cuda")
+
+
+    messages = [
+    {"role": "user", "content": prompt}
+    ]
+
+    print(f"messages = {messages}")
+
+    text = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False # Switches between thinking and non-thinking modes. Default is True.
     )
-    raw = response.choices[0].message.content or ""
-    records = parse_jsonl_response(raw)
+    model_inputs = tokenizer([text], return_tensors="pt").to(model.device)
+
+    
+
+    # conduct text completion
+    generated_ids = model.generate(
+        **model_inputs,
+        max_new_tokens=2048
+    )
+
+    print(f"generated ids")
+    output_ids = generated_ids[0][len(model_inputs.input_ids[0]):].tolist() 
+
+    try:
+        index = len(output_ids) - output_ids[::-1].index(151668)
+    except ValueError:
+        index = 0
+
+    content = tokenizer.decode(output_ids[index:], skip_special_tokens=True).strip("\n")
+
+    del model,tokenizer
+
+    print(f"content = {content}")
+
+    # raw = response.choices[0].message.content or ""
+    records = parse_jsonl_response(content)
     print(f"  parsed {len(records)} valid records (requested {num_examples})")
     return records
 

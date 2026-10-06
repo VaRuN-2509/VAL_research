@@ -29,11 +29,11 @@ from ._utils import (
     MAX_SEQUENCE_LENGTH,
     SYSTEM_MESSAGE,
     TEXT_ENCODER_OUT_LAYERS,
-    encode_flux2_prompt_embeds,
-    get_style_token_positions,
-    load_flux2_text_stack,
+    encode_flux2_klein_prompt_embeds,
+    get_klein_style_token_positions,
+    load_flux2_klein_text_stack,
     pool_positions,
-    prepare_flux2_text_inputs,
+    prepare_flux2_klein_text_inputs,
 )
 
 
@@ -43,12 +43,12 @@ from ._utils import (
 
 
 def collect_style_representations(args: argparse.Namespace) -> tuple[List[np.ndarray], List[int]]:
-    processor, text_encoder = load_flux2_text_stack(
+    tokenizer, text_encoder = load_flux2_klein_text_stack(
         model_name_or_path=args.model,
         device=args.device,
         dtype_name=args.dtype,
     )
-    special_token_ids = getattr(processor.tokenizer, "all_special_ids", [])
+    special_token_ids = getattr(tokenizer, "all_special_ids", [])
     image_token_id = getattr(text_encoder.config, "image_token_id", None)
 
     style_vectors: List[np.ndarray] = []
@@ -69,28 +69,30 @@ def collect_style_representations(args: argparse.Namespace) -> tuple[List[np.nda
                     f"got pos_style={pos_style}, neg_style={neg_style}"
                 )
 
-            pos_inputs = prepare_flux2_text_inputs(
-                processor=processor, prompt=pos_text,
+            pos_inputs = prepare_flux2_klein_text_inputs(
+                tokenizer=tokenizer, prompt=pos_text,
                 max_sequence_length=args.max_sequence_length, system_message=args.system_message,
             )
-            neg_inputs = prepare_flux2_text_inputs(
-                processor=processor, prompt=neg_text,
+            neg_inputs = prepare_flux2_klein_text_inputs(
+                tokenizer=tokenizer, prompt=neg_text,
                 max_sequence_length=args.max_sequence_length, system_message=args.system_message,
             )
 
-            pos_positions = get_style_token_positions(
+
+            pos_positions = get_klein_style_token_positions(
                 formatted_prompt=pos_inputs["formatted_prompt"], user_prompt=pos_text, style=pos_style,
                 plain_offsets=pos_inputs["plain_offsets"],
                 plain_to_input_positions=pos_inputs["plain_to_input_positions"],
                 actual_input_ids=pos_inputs["input_ids"][0].tolist(),
-                special_token_ids=special_token_ids, image_token_id=image_token_id,
+                special_token_ids=special_token_ids
             )
-            neg_positions = get_style_token_positions(
+
+            neg_positions = get_klein_style_token_positions(
                 formatted_prompt=neg_inputs["formatted_prompt"], user_prompt=neg_text, style=neg_style,
                 plain_offsets=neg_inputs["plain_offsets"],
                 plain_to_input_positions=neg_inputs["plain_to_input_positions"],
                 actual_input_ids=neg_inputs["input_ids"][0].tolist(),
-                special_token_ids=special_token_ids, image_token_id=image_token_id,
+                special_token_ids=special_token_ids
             )
             if not pos_positions or not neg_positions:
                 raise ValueError(
@@ -98,16 +100,20 @@ def collect_style_representations(args: argparse.Namespace) -> tuple[List[np.nda
                     f"pos_style={pos_style}, neg_style={neg_style}"
                 )
 
-            pos_embeds = encode_flux2_prompt_embeds(
-                text_encoder=text_encoder, processor=processor, prompt=pos_text, device=args.device,
+            pos_embeds,input_ids_pos = encode_flux2_klein_prompt_embeds(
+                text_encoder=text_encoder, tokenizer=tokenizer, prompt=pos_text, device=args.device,
                 max_sequence_length=args.max_sequence_length, system_message=args.system_message,
                 hidden_states_layers=args.text_encoder_out_layers,
             )
-            neg_embeds = encode_flux2_prompt_embeds(
-                text_encoder=text_encoder, processor=processor, prompt=neg_text, device=args.device,
+
+            
+
+            neg_embeds,input_ids = encode_flux2_klein_prompt_embeds(
+                text_encoder=text_encoder, tokenizer=tokenizer, prompt=neg_text, device=args.device,
                 max_sequence_length=args.max_sequence_length, system_message=args.system_message,
                 hidden_states_layers=args.text_encoder_out_layers,
             )
+
 
             pos_vector = pool_positions(pos_embeds, pos_positions)
             neg_vector = pool_positions(neg_embeds, neg_positions)

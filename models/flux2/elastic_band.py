@@ -38,9 +38,11 @@ from ._utils import (
     TURBO_SIGMAS,
     apply_steering,
     build_pipeline,
-    encode_flux2_prompt_embeds,
-    find_indices_to_edit,
+    encode_flux2_klein_prompt_embeds,
+    find_klein_indices_to_edit,
 )
+
+from diffusers.pipelines.flux2.system_messages import SYSTEM_MESSAGE
 
 # ---------------------------------------------------------------------------
 # Defaults
@@ -54,7 +56,7 @@ HEIGHT = 1024
 WIDTH = 1024
 GUIDANCE_SCALE = 2.5 if USE_LORA else 4.0
 SEED = 42
-INFERENCE_BATCH_SIZE = 4
+INFERENCE_BATCH_SIZE = 2
 
 
 # ---------------------------------------------------------------------------
@@ -67,7 +69,7 @@ class ElasticBandFlux2Runner:
 
     def __init__(
         self,
-        pipe: "Flux2Pipeline",
+        pipe: "Flux2kleinPipeline",
         prompt: str,
         tokens_to_edit: list[str],
         condition_image: "Image.Image",
@@ -78,7 +80,7 @@ class ElasticBandFlux2Runner:
         width: int = WIDTH,
         guidance_scale: float = GUIDANCE_SCALE,
         max_sequence_length: int = MAX_SEQUENCE_LENGTH,
-        text_encoder_out_layers: tuple = TEXT_ENCODER_OUT_LAYERS,
+        text_encoder_out_layers: tuple = (9,18,27),
     ) -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is required for elastic band search.")
@@ -97,28 +99,32 @@ class ElasticBandFlux2Runner:
 
         self.pipe = pipe
         self.pipe.set_progress_bar_config(disable=None)
-        self.text_encoder_device = self.pipe._get_module_execution_device(self.pipe.text_encoder)
+        self.text_encoder_device = "cuda"
 
         self.condition_image = condition_image
-        self.idx_to_edit = find_indices_to_edit(
+        self.idx_to_edit, self.input_ids = find_klein_indices_to_edit(
             pipe=self.pipe,
             prompt=prompt,
             tokens_to_edit=tokens_to_edit,
             max_sequence_length=max_sequence_length,
         )
-        self.base_prompt_embeds = encode_flux2_prompt_embeds(
+        self.base_prompt_embeds,self.input_ids_ = encode_flux2_klein_prompt_embeds(
             text_encoder=self.pipe.text_encoder,
-            processor=self.pipe.tokenizer,
+            tokenizer=self.pipe.tokenizer,
             prompt=prompt,
             device=self.text_encoder_device,
             max_sequence_length=max_sequence_length,
-            system_message=self.pipe.system_message,
+            system_message=SYSTEM_MESSAGE,
             hidden_states_layers=text_encoder_out_layers,
         )
+
+        print(f"got here")
 
         self.dreamsim_model, self.dreamsim_preprocess = dreamsim(
             pretrained=True, device=str(self.dreamsim_device)
         )
+
+        print(f"got here 2")
         self.image_cache: dict[float, Image.Image] = {}
         self.embed_cache: dict[float, torch.Tensor] = {}
         self.reference_distance_cache: dict[float, float] = {}
@@ -160,8 +166,17 @@ class ElasticBandFlux2Runner:
                 ],
                 dim=0,
             )
+
+            print(f"[DEBUG] Target indices (idx_to_edit): {self.idx_to_edit}")
+
+            # Decode the target tokens to verify you hit the right word
+            tokenizer = self.pipe.tokenizer
+            decoded = [tokenizer.decode(self.input_ids[i]) for i in self.idx_to_edit]
+            print(f"[DEBUG] Decoded tokens at indices: {decoded}")
             generators = [torch.Generator(device="cuda").manual_seed(self.seed) for _ in chunk]
+            
             with torch.inference_mode():
+                fake_embeds = torch.zeros((len(chunk), 1, prompt_embeds.shape[-1]), device=prompt_embeds.device,dtype=torch.bfloat16)
                 output = self.pipe(
                     image=self.condition_image,
                     prompt=None,
@@ -169,7 +184,7 @@ class ElasticBandFlux2Runner:
                     sigmas=TURBO_SIGMAS if self.use_lora else None,
                     height=self.height,
                     width=self.width,
-                    num_inference_steps=8 if self.use_lora else 50,
+                    num_inference_steps=8 if self.use_lora else 8,
                     guidance_scale=self.guidance_scale,
                     max_sequence_length=self.max_sequence_length,
                     text_encoder_out_layers=self.text_encoder_out_layers,

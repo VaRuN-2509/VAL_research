@@ -124,10 +124,8 @@ def select_tokens(
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        torch_dtype="auto",
-        device_map="auto",
-    )
+        model_name
+    ).to(device)
 
     messages = [{"role": "user", "content": build_prompt(prompt, concept)}]
     text = tokenizer.apply_chat_template(

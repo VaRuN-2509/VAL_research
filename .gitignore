@@ -1,0 +1,16 @@
+*.pth
+*.tar
+*./__pycache__/**
+*.png
+*.jpg
+./models/checkpoints
+steering/__pycache__/
+models/__pycache__/
+dataset/__pycache__/
+__pycache__/
+models/pretrained.zip
+models/trusted_list
+outputs/
+outputs_flux2_steering/
+models/facebookresearch_dino_main/
+models/ensemble_lora/

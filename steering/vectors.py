@@ -50,8 +50,9 @@ def find_all_spans(text: str, needle: str) -> List[Span]:
 
 
 def split_style_terms(style: str) -> List[str]:
-    """Split a style identifier into searchable terms (e.g. ``clean_shaved`` → ``['clean', 'shaved']``)."""
-    return [part for part in re.split(r"[_\s]+", (style or "").strip()) if part]
+    """Split a style identifier into searchable terms (e.g. ``non-bearded`` → ``['non', 'bearded']``)."""
+    # Added '\-' to the regex to properly handle hyphenated style pairs
+    return [part for part in re.split(r"[_\-\s]+", (style or "").strip()) if part]
 
 
 def pool_tokens(hidden_states: torch.Tensor, token_indices: Sequence[int]) -> Optional[torch.Tensor]:
