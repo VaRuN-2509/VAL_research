@@ -18,7 +18,8 @@ Instantiate an ``ElasticBandConfig`` with model-specific hyperparameters and cal
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from bisect import bisect_right
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional, Protocol, runtime_checkable
 
@@ -29,13 +30,6 @@ import numpy as np
 import torch
 from sklearn.isotonic import IsotonicRegression
 
-from elastic_band import (
-    ElasticBandConfig,
-    ElasticBandRunner,
-    batched,
-    canonical_strength,
-    cosine_step,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +486,7 @@ The new algorithm:
 
 @dataclass
 class MonotonicBandConfig(ElasticBandConfig):
-    """Extends ElasticBandConfig with monotonicity-enforcement parameters."""
+    """Score-sorted search settings; legacy filtering fields remain compatible."""
 
     # ---- Composite metric weights (must sum to 1) ----
     w_dreamsim:    float = 0.35
@@ -519,6 +513,16 @@ class MonotonicBandConfig(ElasticBandConfig):
     # ---- Score caching ----
     # Re-use scores already computed during elastic-band iterations.
     reuse_cached_scores: bool = True
+
+    # Score-sorted midpoint search (legacy move/isotonic/gap-fill fields are unused).
+    max_insertions_per_pass: int = 8
+    min_score_gap: float = 0.01
+    min_pair_distance: float = 0.01  # Minimum DreamSim gap between retained images.
+    min_dreamsim_distance: float = 0.02  # Minimum distance from baseline (strict >).
+    min_refinement_pair_gap: float = 0.01  # Skip close neighbors; 0 disables this.
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 # ---------------------------------------------------------------------------
@@ -788,6 +792,7 @@ class ScoreTable:
 # ---------------------------------------------------------------------------
 
 
+# Legacy helper retained for external callers; the score-sorted search does not use it.
 def enforce_isotonic_monotonicity(
     strengths: list[float],
     scores: list[float],
@@ -828,6 +833,7 @@ def enforce_isotonic_monotonicity(
 # ---------------------------------------------------------------------------
 
 
+# Legacy helper retained for external callers; unsafe for nonmonotonic scores.
 def fill_perceptual_gap(
     left_strength:  float,
     right_strength: float,
@@ -894,397 +900,205 @@ def fill_perceptual_gap(
 
 
 
-def elastic_band_search_monotonic(
-    runner:          ElasticBandRunner,
-    scorer:          DefaultCompositeScorer,
-    concept_dir:     Path,
-    concept_name:    str,
-    steering_vector: torch.Tensor,
-    a_min:           float,
-    a_max:           float,
-    config:          MonotonicBandConfig,
-) -> dict:
+def score_sorted_search(
+    evaluate,
+    a_min,
+    a_max,
+    *,
+    initial_points=8,
+    passes=25,
+    max_insertions_per_pass=8,
+    max_points=24,
+    canonicalize=float,
+    pair_distance=None,
+    min_pair_gap=0.0,
+):
+    """Sample strength midpoints; keep (score, strength) pairs score-sorted.
+
+    evaluate(strength) must return a finite, repeatable scalar score.
+    Ties are retained here for exploration, then filtered by the caller.
+    canonicalize must match the image cache's strength precision.
+    With min_pair_gap > 0, skip adjacent pairs whose pair_distance is <= it.
+    This skips only the current pair; sorting can create different neighbors.
     """
-    Full monotonic elastic-band search.
+    if not (math.isfinite(a_min) and math.isfinite(a_max) and a_min <= a_max):
+        raise ValueError("Expected finite bounds with a_min <= a_max")
+    counts = (initial_points, passes, max_insertions_per_pass, max_points)
+    if any(not isinstance(n, int) or isinstance(n, bool) for n in counts):
+        raise ValueError("Point counts, passes and insertion limits must be integers")
+    if initial_points < 2 or passes < 0 or max_insertions_per_pass < 0:
+        raise ValueError("Need initial_points >= 2 and nonnegative pass limits")
+    if max_points < initial_points:
+        raise ValueError("max_points must be >= initial_points")
 
-    Phase 1 — Adaptive placement (same as original elastic_band_search)
-    -------------------------------------------------------------------
-    Place control points on [a_min, a_max] so that consecutive images
-    are roughly equidistant in composite-score space.
+    if not math.isfinite(min_pair_gap) or min_pair_gap < 0:
+        raise ValueError("min_pair_gap must be finite and nonnegative")
+    if min_pair_gap > 0 and pair_distance is None:
+        raise ValueError("pair_distance is required when min_pair_gap > 0")
 
-    Phase 2 — Score every control point
-    ------------------------------------
-    Compute composite perceptual score for every control point.
+    points, seen, trace = [], set(), []
 
-    Phase 3 — Sort by score, enforce isotonic monotonicity
-    -------------------------------------------------------
-    Re-order control points by ascending composite score (not by α).
-    Remove isotonic outliers.
+    def insert(strength):
+        strength = float(canonicalize(strength))
+        if not math.isfinite(strength):
+            raise ValueError("Canonical strength must be finite")
+        if not a_min <= strength <= a_max or strength in seen:
+            return False
+        score = float(evaluate(strength))
+        if not math.isfinite(score):
+            raise ValueError(f"Nonfinite perceptual score at {strength=}")
+        seen.add(strength)
+        # Tuple ordering uses strength only as a deterministic tie breaker.
+        points.insert(bisect_right(points, (score, strength)), (score, strength))
+        return True
 
-    Phase 4 — Fill perceptual gaps
-    --------------------------------
-    For any consecutive slider pair whose perceptual gap is anomalously
-    large, binary-search for an α that sits perceptually between them.
+    for j in range(initial_points):
+        strength = a_max if j == initial_points - 1 else (
+            a_min + (a_max - a_min) * j / (initial_points - 1)
+        )
+        insert(strength)
+    if not points:
+        raise ValueError("No representable strengths in bounds; check cache precision")
 
-    Phase 5 — Validity filter
-    -------------------------
-    Keep only points within config.max_dreamsim_distance of the reference.
-
-    Returns
-    -------
-    dict with keys:
-        stop_reason             : str
-        final_control_points    : list[float]   raw α values (Phase 1 output)
-        scored_points           : list[dict]    {strength, composite_score, ...}
-        sorted_slider_strengths : list[float]   Phase-3+4 output (use this!)
-        sorted_slider_scores    : list[float]   corresponding composite scores
-        valid_control_points    : list[float]   within dreamsim threshold
-        outliers_removed        : list[float]   strengths dropped in Phase 3
-        reference_distances     : dict
-        iterations              : list[dict]    elastic-band trace
-    """
-    # ------------------------------------------------------------------
-    # Degenerate case
-    # ------------------------------------------------------------------
-    print(scorer.pair_composite_distance)
-    print(scorer.__class__)
-    import inspect
-    print(inspect.signature(scorer.pair_composite_distance))
-
-    print(config)
-    if math.isclose(a_min, a_max, abs_tol=config.epsilon):
-        value    = canonical_strength(a_max)
-        distance = runner.reference_distance(concept_dir, concept_name, steering_vector, value)
-        score    = scorer.composite_distance(concept_dir, concept_name, steering_vector, value)
-        return {
-            "stop_reason":             "degenerate_interval",
-            "iterations":              [],
-            "final_control_points":    [value],
-            "scored_points":           [{"strength": value, "composite_score": score}],
-            "sorted_slider_strengths": [value],
-            "sorted_slider_scores":    [score],
-            "valid_control_points":    [value],
-            "outliers_removed":        [],
-            "reference_distances":     {f"{value:+.6f}": distance},
-        }
-
-    if a_min >= a_max:
-        raise ValueError(f"Expected a_min < a_max, got {a_min=} >= {a_max=}")
-
-    # ------------------------------------------------------------------
-    # Phase 1: Adaptive elastic-band placement
-    # ------------------------------------------------------------------
-    print(f"\n[Phase 1] Adaptive placement on [{a_min}, {a_max}]")
-
-    control_points = [
-        canonical_strength(v)
-        for v in np.linspace(
-            a_min, a_max, config.starting_number_of_points, dtype=np.float64
-        ).tolist()
-    ]
-    move_threshold = max(config.move_fraction * config.epsilon, config.min_meaningful_move)
-    interval_width = abs(a_max - a_min)
-    trace_iterations = []
     stop_reason = "max_iterations_reached"
-
-    for iteration in range(1, config.maximum_number_of_iterations + 1):
-        runner.generate_images(concept_dir, concept_name, steering_vector, control_points)
-
-        # ---- Reference distances (for validity, not for ordering) ----
-        reference_distances_iter = [
-            {
-                "strength": v,
-                "dreamsim_to_reference": runner.reference_distance(
-                    concept_dir, concept_name, steering_vector, v
-                ),
-            }
-            for v in control_points
-        ]
-
-        # ---- Composite pair gaps (replaces raw DreamSim pair gaps) ----
-        raw_gaps        = []
-        normalized_gaps = []
-        for left, right in zip(control_points[:-1], control_points[1:]):
-            # Use composite pair distance so elastic band works in composite space
-
-            gap = scorer.pair_composite_distance(
-                concept_dir, concept_name, steering_vector, left, right)
-            raw_gaps.append({"left": left, "right": right, "composite_gap": gap})
-            normalized_gaps.append(gap / max(config.target_gap, 1e-8))
-
-        if not normalized_gaps:
-            trace_iterations.append({
-                "iteration": iteration, "action": "stop",
-                "reason": "no_neighbor_gaps",
-                "control_points": list(control_points),
-            })
-            stop_reason = "no_neighbor_gaps"
+    for iteration in range(1, passes + 1):
+        i, inserted, attempted, skipped = 0, 0, 0, 0
+        while i + 1 < len(points):
+            if inserted >= max_insertions_per_pass or len(points) >= max_points:
+                break
+            left, right = points[i][1], points[i + 1][1]
+            if min_pair_gap > 0:
+                gap = float(pair_distance(left, right))
+                if not math.isfinite(gap) or gap < 0:
+                    raise ValueError("Pair distance must be finite and nonnegative")
+                if gap <= min_pair_gap:
+                    skipped += 1
+                    i += 1
+                    continue
+            attempted += 1
+            inserted += insert(left / 2 + right / 2)
+            # Advance in the current, dynamically reordered array. Revisited
+            # strengths are skipped; the insertion cap bounds array growth.
+            i += 1
+        trace.append({"iteration": iteration, "attempted": attempted,
+                      "inserted": inserted, "skipped_small_gaps": skipped, "control_points": [a for _, a in points]})
+        if len(points) >= max_points:
+            stop_reason = "maximum_number_of_points"
+            break
+        if inserted == 0:
+            stop_reason = "no_eligible_new_midpoints"
             break
 
-        largest_gap_index = int(np.argmax(normalized_gaps))
+    return {"points": [a for _, a in points],
+            "scores": [score for score, _ in points],
+            "iterations": trace, "stop_reason": stop_reason}
 
-        # ---- Expand ----
+
+def elastic_band_search_monotonic(
+    runner: ElasticBandRunner,
+    scorer: CompositeScorer,
+    concept_dir: Path,
+    concept_name: str,
+    steering_vector: torch.Tensor,
+    a_min: float,
+    a_max: float,
+    config: MonotonicBandConfig,
+) -> dict:
+    """Score-sorted sampling, validity/tie filtering, and continuity diagnostics.
+
+    All slider outputs remain in measured composite-score order. No fitted
+    scores or strength-based reordering are used. Pairwise DreamSim checks
+    diagnose sampled transitions; they do not certify interpolated images.
+    """
+    for name in ("min_score_gap", "min_pair_distance", "min_dreamsim_distance",
+                 "min_refinement_pair_gap", "max_dreamsim_distance",
+                 "target_gap", "expand_threshold"):
+        value = getattr(config, name)
+        if not isinstance(value, (int, float)):
+            raise TypeError(f"config.{name} must be a number; got {value!r}")
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"config.{name} must be finite and nonnegative")
+    if config.min_dreamsim_distance > config.max_dreamsim_distance:
+        raise ValueError("min_dreamsim_distance must be <= max_dreamsim_distance")
+
+    def evaluate(strength):
+        runner.generate_images(concept_dir, concept_name, steering_vector, [strength])
+        return scorer.composite_distance(
+            concept_dir, concept_name, steering_vector, strength
+        )
+
+    def pair_distance(left, right):
+        return runner.pair_distance(
+            concept_dir, concept_name, steering_vector, left, right
+        )
+
+    search = score_sorted_search(
+        evaluate, a_min, a_max,
+        initial_points=config.starting_number_of_points,
+        passes=config.maximum_number_of_iterations,
+        max_insertions_per_pass=config.max_insertions_per_pass,
+        max_points=config.maximum_number_of_points,
+        canonicalize=canonical_strength,
+        pair_distance=pair_distance,
+        min_pair_gap=config.min_refinement_pair_gap,
+    )
+    kept, scored_points, removed, pair_gaps = [], [], [], []
+    reference_distances = {}
+    for strength, score in zip(search["points"], search["scores"]):
+        ref_dist = float(runner.reference_distance(
+            concept_dir, concept_name, steering_vector, strength
+        ))
+        if not math.isfinite(ref_dist) or ref_dist < 0:
+            raise ValueError(f"Invalid reference distance at {strength=}")
+        reference_distances[f"{strength:+.6f}"] = ref_dist
+        scored_points.append({"strength": strength, "composite_score": score,
+                              "dreamsim_ref": ref_dist})
+        reason = None
+        pair_gap = None
+        # A zero lower threshold keeps the baseline for backward compatibility.
         if (
-            normalized_gaps[largest_gap_index] > 1.0 + config.expand_threshold
-            and len(control_points) < config.maximum_number_of_points
+            strength != 0.0
+            and config.min_dreamsim_distance > 0
+            and ref_dist <= config.min_dreamsim_distance
         ):
-            midpoint = canonical_strength(
-                0.5 * (control_points[largest_gap_index]
-                       + control_points[largest_gap_index + 1])
-            )
-            if midpoint not in control_points:
-                trace_iterations.append({
-                    "iteration":             iteration,
-                    "action":                "expand",
-                    "control_points_before": list(control_points),
-                    "neighbor_gaps":         raw_gaps,
-                    "normalized_gaps":       normalized_gaps,
-                    "inserted_midpoint":     midpoint,
-                })
-                control_points = (
-                    control_points[: largest_gap_index + 1]
-                    + [midpoint]
-                    + control_points[largest_gap_index + 1:]
-                )
-                continue
+            reason = "too_close_to_reference"
+        elif ref_dist > config.max_dreamsim_distance:
+            reason = "reference_distance"
+        elif kept and score - kept[-1][1] <= config.min_score_gap:
+            reason = "score_tie_or_near_tie"
+        elif kept:
+            pair_gap = float(pair_distance(kept[-1][0], strength))
+            if not math.isfinite(pair_gap) or pair_gap < 0:
+                raise ValueError("Pair distance must be finite and nonnegative")
+            if pair_gap <= config.min_pair_distance:
+                reason = "duplicate_or_near_duplicate_image"
+        if reason:
+            removed.append({"strength": strength, "reason": reason})
+            continue
+        if kept:
+            pair_gaps.append({"left": kept[-1][0], "right": strength,
+                              "dreamsim_gap": pair_gap})
+        kept.append((strength, score))
 
-        # ---- Move ----
-        moved          = False
-        base_step      = cosine_step(
-            iteration, config.maximum_number_of_iterations, interval_width, config
-        )
-        updated_points = list(control_points)
-        move_updates   = []
-        updated_from_left = [control_points[0]]
-
-        for index in range(1, len(control_points) - 1):
-            left_bound  = updated_from_left[-1] + config.epsilon
-            right_bound = control_points[index + 1] - config.epsilon
-            if left_bound > right_bound:
-                right_bound = left_bound
-
-            left_gap      = normalized_gaps[index - 1]
-            right_gap     = normalized_gaps[index]
-            gap_imbalance = abs(left_gap - right_gap)
-            max_local_gap = max(left_gap, right_gap)
-
-            if (
-                max_local_gap  < config.min_normalized_gap_for_move
-                or gap_imbalance < config.min_gap_imbalance_for_move
-            ):
-                current_value = canonical_strength(
-                    min(max(control_points[index], left_bound), right_bound)
-                )
-                updated_points[index] = current_value
-                updated_from_left.append(current_value)
-                continue
-
-            direction    = -1.0 if left_gap > right_gap else 1.0
-            step         = base_step * (1.0 + config.lam * gap_imbalance)
-            proposed     = control_points[index] + direction * step
-            new_value    = canonical_strength(
-                min(max(proposed, left_bound), right_bound)
-            )
-
-            if abs(new_value - control_points[index]) >= move_threshold:
-                move_updates.append({
-                    "index":              index,
-                    "old_value":          control_points[index],
-                    "new_value":          new_value,
-                    "left_gap_norm":      left_gap,
-                    "right_gap_norm":     right_gap,
-                    "gap_imbalance":      gap_imbalance,
-                    "direction":          "left" if direction < 0 else "right",
-                })
-                updated_points[index] = new_value
-                moved = True
-                updated_from_left.append(new_value)
-            else:
-                current_value = canonical_strength(
-                    min(max(control_points[index], left_bound), right_bound)
-                )
-                updated_points[index] = current_value
-                updated_from_left.append(current_value)
-
-        updated_points[-1] = control_points[-1]
-        trace_iterations.append({
-            "iteration":             iteration,
-            "action":                "move" if moved else "stop",
-            "reason":                None if moved else "no_point_moved",
-            "control_points_before": list(control_points),
-            "control_points_after":  list(updated_points),
-            "neighbor_gaps":         raw_gaps,
-            "normalized_gaps":       normalized_gaps,
-            "base_step":             base_step,
-            "updates":               move_updates,
-        })
-        control_points = updated_points
-
-        if not moved:
-            stop_reason = "no_point_moved"
-            break
-
-    final_control_points = list(control_points)
-    print(f"[Phase 1] Done. {len(final_control_points)} control points. "
-          f"stop_reason={stop_reason}")
-
-    # ------------------------------------------------------------------
-    # Phase 2: Score every control point
-    # ------------------------------------------------------------------
-    print(f"\n[Phase 2] Scoring {len(final_control_points)} control points …")
-
-    runner.generate_images(
-        concept_dir, concept_name, steering_vector, final_control_points
-    )
-
-    score_table = ScoreTable()
-    final_reference_distances: dict[str, float] = {}
-    scored_points: list[dict] = []
-
-    for strength in final_control_points:
-        ref_dist = runner.reference_distance(
-            concept_dir, concept_name, steering_vector, strength
-        )
-        comp_score = scorer.composite_distance(
-            concept_dir, concept_name, steering_vector, strength
-        )
-        score_table.add(strength, comp_score)
-        final_reference_distances[f"{strength:+.6f}"] = ref_dist
-
-        # Grab individual sub-scores for the record
-        sub_rec = scorer._score_record(
-            concept_dir, concept_name, steering_vector, strength
-        ) if not math.isclose(strength, 0.0, abs_tol=1e-6) else {}
-
-        scored_points.append({
-            "strength":         strength,
-            "composite_score":  comp_score,
-            "dreamsim_dist":    sub_rec.get("dreamsim_dist"),
-            "lpips_dist":       sub_rec.get("lpips_dist"),
-            "clip_dist":        sub_rec.get("clip_dist"),
-            "directional_sim":  sub_rec.get("directional_sim"),
-            "dreamsim_ref":     ref_dist,
-        })
-        print(f"  α={strength:+.4f}  composite={comp_score:.4f}  "
-              f"dreamsim_ref={ref_dist:.4f}")
-
-    # ------------------------------------------------------------------
-    # Phase 3: Sort by composite score + isotonic monotonicity
-    # ------------------------------------------------------------------
-    print(f"\n[Phase 3] Sorting by composite score and enforcing monotonicity …")
-
-    sorted_pairs = score_table.sorted_by_score()           # (strength, score)
-    sorted_strengths_raw = [p[0] for p in sorted_pairs]
-    sorted_scores_raw    = [p[1] for p in sorted_pairs]
-
-    print(f"  Score-sorted strengths: {sorted_strengths_raw}")
-    print(f"  Score-sorted scores   : {[f'{s:.4f}' for s in sorted_scores_raw]}")
-
-    clean_strengths, clean_scores, outliers = enforce_isotonic_monotonicity(
-        sorted_strengths_raw,
-        sorted_scores_raw,
-        outlier_fraction=config.isotonic_outlier_fraction,
-    )
-
-    print(f"  After isotonic filter : {clean_strengths}")
-    print(f"  Outliers removed      : {outliers}")
-
-    # ------------------------------------------------------------------
-    # Phase 4: Fill large perceptual gaps
-    # ------------------------------------------------------------------
-    print(f"\n[Phase 4] Checking for large perceptual gaps to fill …")
-
-    if len(clean_scores) >= 2:
-        gaps    = np.diff(clean_scores)
-        median_gap = float(np.median(gaps)) if len(gaps) > 0 else 0.0
-        threshold  = config.gap_fill_threshold * max(median_gap, 1e-6)
-
-        filled_strengths = [clean_strengths[0]]
-        filled_scores    = [clean_scores[0]]
-
-        for i in range(len(clean_strengths) - 1):
-            gap = clean_scores[i + 1] - clean_scores[i]
-            if gap > threshold:
-                target_score = 0.5 * (clean_scores[i] + clean_scores[i + 1])
-                print(f"  Gap {gap:.4f} > threshold {threshold:.4f} between "
-                      f"α={clean_strengths[i]:+.4f} and α={clean_strengths[i+1]:+.4f}. "
-                      f"Searching for fill point …")
-
-                result = fill_perceptual_gap(
-                    left_strength  = clean_strengths[i],
-                    right_strength = clean_strengths[i + 1],
-                    left_score     = clean_scores[i],
-                    right_score    = clean_scores[i + 1],
-                    target_score   = target_score,
-                    runner         = runner,
-                    scorer         = scorer,
-                    concept_dir    = concept_dir,
-                    concept_name   = concept_name,
-                    steering_vector = steering_vector,
-                    config         = config,
-                )
-                if result is not None:
-                    fill_strength, fill_score = result
-                    print(f"    → Inserted fill point α={fill_strength:+.4f}, "
-                          f"score={fill_score:.4f}")
-                    filled_strengths.append(fill_strength)
-                    filled_scores.append(fill_score)
-                    # Update reference distances
-                    ref_dist = runner.reference_distance(
-                        concept_dir, concept_name, steering_vector, fill_strength
-                    )
-                    final_reference_distances[f"{fill_strength:+.6f}"] = ref_dist
-                else:
-                    print(f"    → No suitable fill point found.")
-
-            filled_strengths.append(clean_strengths[i + 1])
-            filled_scores.append(clean_scores[i + 1])
-
-        clean_strengths = filled_strengths
-        clean_scores    = filled_scores
-
-    # ------------------------------------------------------------------
-    # Phase 5: Validity filter (dreamsim to reference)
-    # ------------------------------------------------------------------
-    print(f"\n[Phase 5] Validity filter (max_dreamsim_distance="
-          f"{config.max_dreamsim_distance}) …")
-
-    valid_slider_strengths = []
-    valid_slider_scores    = []
-
-    for strength, score in zip(clean_strengths, clean_scores):
-        key = f"{strength:+.6f}"
-        ref_dist = final_reference_distances.get(key)
-        if ref_dist is None:
-            ref_dist = runner.reference_distance(
-                concept_dir, concept_name, steering_vector, strength
-            )
-            final_reference_distances[key] = ref_dist
-
-        if ref_dist <= config.max_dreamsim_distance:
-            valid_slider_strengths.append(strength)
-            valid_slider_scores.append(score)
-        else:
-            print(f"  Dropped α={strength:+.4f}: dreamsim_ref={ref_dist:.4f} "
-                  f"> {config.max_dreamsim_distance}")
-
-    print(f"\n[Done] Final slider has {len(valid_slider_strengths)} steps.")
-    print(f"  Slider strengths (ordered by composite score): {valid_slider_strengths}")
-    print(f"  Slider scores                                : "
-          f"{[f'{s:.4f}' for s in valid_slider_scores]}")
-
+    gap_limit = config.target_gap * (1 + config.expand_threshold)
+    unresolved_gaps = [gap for gap in pair_gaps if gap["dreamsim_gap"] > gap_limit]
+    strengths = [a for a, _ in kept]
+    scores = [score for _, score in kept]
     return {
-        "stop_reason":             stop_reason,
-        "iterations":              trace_iterations,
-        "final_control_points":    final_control_points,
-        "scored_points":           scored_points,
-        "sorted_slider_strengths": valid_slider_strengths,
-        "sorted_slider_scores":    valid_slider_scores,
-        "valid_control_points":    sorted(set(
-            canonical_strength(s) for s in valid_slider_strengths
-        )),
-        "outliers_removed":        outliers,
-        "reference_distances":     final_reference_distances,
+        "stop_reason": search["stop_reason"],
+        "iterations": search["iterations"],
+        "final_control_points": search["points"],
+        "scored_points": scored_points,
+        "sorted_slider_strengths": strengths,
+        "sorted_slider_scores": scores,
+        "valid_control_points": list(strengths),
+        "outliers_removed": [item["strength"] for item in removed],
+        "removed_points": removed,
+        "reference_distances": reference_distances,
+        "neighbor_gaps": pair_gaps,
+        "unresolved_gaps": unresolved_gaps,
+        "sampled_transitions_within_limit": len(kept) >= 2 and not unresolved_gaps,
+        "enough_slider_steps": len(kept) >= config.min_slider_steps,
     }
 
 
