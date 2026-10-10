@@ -240,6 +240,7 @@ def main() -> None:
             config=elastic_band_config,
         )
 
+        print(f"running elastic band monotic search with initialization: {initialization}")
         default_comp_scorer = DefaultCompositeScorer(runner = runner, intensity_scorer=scorer,image_loader=image_loader,config = MonotonicBandConfig, text_direction = text_direction,src_img_path=args.input_image)
         elastic_result = elastic_band_search_monotonic(
             runner=runner,
@@ -295,27 +296,29 @@ def main() -> None:
 
     # # 2) Safety net: sort + clean the final valid points into a monotone slider
     # ["clip_dist", "lpips_dist", "directional_sim", "dreamsim_dist"]
-    # final_strengths, debug = build_robust_slider(
-    #     scorer=scorer,
-    #     concept_dir=eb_dir,
-    #     concept_name=args.concept,
-    #     steering_vector=steering_vector,
-    #     candidate_strengths=eb_summary["elastic_search_result"]["valid_control_points"],
-    #     image_loader=image_loader,
-    #     text_direction=text_direction,
-    #     num_slider_steps=8,
-    #     chosen_metric = "dreamsim_dist",
-    #     plot=True,
-    #     save_dir = Path(concept_dir)
-    # )
+    print("valid control points from elastic band search:", eb_summary["elastic_search_result"]["valid_control_points"])
+    final_strengths, debug = build_robust_slider(
+        scorer=scorer,
+        concept_dir=eb_dir,
+        concept_name=args.concept,
+        steering_vector=steering_vector,
+        candidate_strengths=eb_summary["elastic_search_result"]["valid_control_points"],
+        image_loader=image_loader,
+        text_direction=text_direction,
+        num_slider_steps=8,
+        chosen_metric = "dreamsim_dist",
+        plot=True,
+        src_img_path=args.input_image,
+        save_dir = Path(concept_dir)
+    )
 
-    # print("Final perceptually-monotonic slider strengths:", final_strengths)
+    print("Final perceptually-monotonic slider strengths:", final_strengths)
 
 
     # -----------------------------------------------------------------------
     # # Step 5: Inference across the valid range
     # -----------------------------------------------------------------------
-    final_strengths = eb_summary["elastic_search_result"]["valid_control_points"]
+    # final_strengths = eb_summary["elastic_search_result"]["valid_control_points"]
     inference_dir.mkdir(parents=True, exist_ok=True)
     sorted_inference_dir = concept_dir / "inference_sorted"
     sorted_inference_dir.mkdir(parents=True, exist_ok=True)
