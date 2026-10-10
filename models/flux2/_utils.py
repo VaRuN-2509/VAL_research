@@ -322,7 +322,7 @@ def apply_steering(
     for batch_idx in range(prompt_embeds.shape[0]):
         for idx in idx_to_edit:
             if idx < prompt_embeds.shape[1]:
-                prompt_embeds[batch_idx, idx, :] += factor * torch.randn_like(steering_vec)     
+                prompt_embeds[batch_idx, idx, :] += factor * steering_vec     
     return prompt_embeds
 
 
