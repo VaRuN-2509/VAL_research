@@ -999,7 +999,7 @@ class RobustDistanceRunner:
 
     def _composite(self, concept_dir, concept_name, steering_vector, a, b, dreamsim_value):
         key = (str(concept_dir), concept_name, canonical_strength(a), canonical_strength(b))
-        src_img = Image.open("models/flux2/vintage_car2.png").convert("RGB")
+        src_img = Image.open("./assets/dress.png").convert("RGB")
 
         if key in self._pair_cache:
             rec = self._pair_cache[key]
@@ -1085,7 +1085,7 @@ def sort_strengths_by_intensity(
     image_loader: ImageLoader,
     text_direction: Optional[torch.Tensor] = None,
     ref_strength: float = 0.0,
-    src_img_path: str = "models/flux2/horse_uncle.png",
+    src_img_path: str = "./assets/dress.png",
     plot: bool = False,
     save_dir: Optional[Path] = None,
     chosen_metric: str = "lpips_dist",
@@ -1267,6 +1267,7 @@ def build_robust_slider(
     drop_outliers: bool = True,
     chosen_metric: str = "lpips_dist",   # which metric the user wants to sort by
     plot: bool = False,
+    src_img_path: str = "./assets/dress.png",
     save_dir: Optional[Path] = None,
 ) -> Tuple[List[float], dict]:
     """
@@ -1292,7 +1293,7 @@ def build_robust_slider(
         plot=False,           # we do richer plots below
         save_dir=save_dir,
         chosen_metric=chosen_metric,
-        src_img_path="models/flux2/vintage_car2.png"
+        src_img_path=src_img_path
     )
 
     if not sorted_strengths:
